@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Голосовая проверка</title>
+</head>
+<body>
+    <h1>Голосовая проверка</h1>
+    {% if password_unlocked %}
+        <form id="secret-page-form" action="{{ url_for('instructions') }}" method="get">
+            <button type="submit">Super secret page</button>
+        </form>
+    {% endif %}
+
+    <section>
+        <h2>Пароль</h2>
+        <p>{{ password_prompt }}</p>
+        <form class="recording-form" action="{{ url_for('check_password') }}" method="post" enctype="multipart/form-data">
+            <button class="start-recording" type="button">Записать пароль (5 секунд)</button>
+            <button class="stop-recording" type="button" disabled>Остановить запись</button>
+            <p class="recording-status" aria-live="polite"></p>
+            <input class="audio-input" name="password_audio" type="file" accept=".wav,audio/wav" hidden>
+            <button type="submit">Проверить пароль</button>
+        </form>
+        {% if password_error %}
+            <p>{{ password_error }}</p>
+        {% endif %}
+        {% if password_recognized is defined %}
+            <p>Распознанная речь: {{ password_recognized }}</p>
+            <p>Проверка пароля: {% if password_matches %}Правильно!{% else %}Неправильно! Попробуйте еще раз.{% endif %}</p>
+        {% endif %}
+    </section>
+
+    <section>
+        <h2>Игра проверки слов</h2>
+        <p>{{ word_prompt }}</p>
+        <form class="recording-form" action="{{ url_for('check_word') }}" method="post" enctype="multipart/form-data">
+            <button class="start-recording" type="button">Записать слово (5 секунд)</button>
+            <button class="stop-recording" type="button" disabled>Остановить запись</button>
+            <p class="recording-status" aria-live="polite"></p>
+            <input class="audio-input" name="word_audio" type="file" accept=".wav,audio/wav" hidden>
+            <button type="submit">Проверить слово</button>
+        </form>
+        {% if word_error %}
+            <p>{{ word_error }}</p>
+        {% endif %}
+        {% if word_recognized is defined %}
+            <p>Распознанная речь: {{ word_recognized }}</p>
+            <p>Проверка слова: {% if word_matches %}Правильно!{% else %}Неправильно! Попробуйте еще раз.{% endif %}</p>
+        {% endif %}
+    </section>
+
+    <script>
+        const secretPageForm = document.getElementById("secret-page-form");
+        if (secretPageForm) {
+            secretPageForm.addEventListener("submit", () => {
+                secretPageForm.querySelector("button").hidden = true;
+            });
+        }
+
+        function makeWav(sampleChunks, sampleRate) {
+            const length = sampleChunks.reduce((total, chunk) => total + chunk.length, 0);
+            const pcm = new Float32Array(length);
+            let offset = 0;
+            for (const chunk of sampleChunks) {
+                pcm.set(chunk, offset);
+                offset += chunk.length;
+            }
+
+            const buffer = new ArrayBuffer(44 + pcm.length * 2);
+            const view = new DataView(buffer);
+            const writeText = (position, text) => {
+                for (let i = 0; i < text.length; i++) {
+                    view.setUint8(position + i, text.charCodeAt(i));
+                }
+            };
+            writeText(0, "RIFF");
+            view.setUint32(4, 36 + pcm.length * 2, true);
+            writeText(8, "WAVE");
+            writeText(12, "fmt ");
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeText(36, "data");
+            view.setUint32(40, pcm.length * 2, true);
+            for (let i = 0; i < pcm.length; i++) {
+                const sample = Math.max(-1, Math.min(1, pcm[i]));
+                view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+            }
+            return new Blob([buffer], { type: "audio/wav" });
+        }
+
+        document.querySelectorAll(".recording-form").forEach((form) => {
+            const startButton = form.querySelector(".start-recording");
+            const stopButton = form.querySelector(".stop-recording");
+            const status = form.querySelector(".recording-status");
+            const audioInput = form.querySelector(".audio-input");
+            let stream;
+            let audioContext;
+            let source;
+            let processor;
+            let samples = [];
+            let stopTimer;
+
+            async function stopRecording() {
+                clearTimeout(stopTimer);
+                stopButton.disabled = true;
+                const sampleRate = audioContext.sampleRate;
+                if (processor) {
+                    processor.disconnect();
+                    source.disconnect();
+                    processor.onaudioprocess = null;
+                }
+                if (stream) {
+                    stream.getTracks().forEach((track) => track.stop());
+                }
+                if (audioContext) {
+                    await audioContext.close();
+                }
+                stream = null;
+                audioContext = null;
+                processor = null;
+                source = null;
+                startButton.disabled = false;
+
+                if (!samples.length) {
+                    status.textContent = "Запись не получилась. Попробуйте еще раз.";
+                    return;
+                }
+
+                const file = new File([makeWav(samples, sampleRate)], "recording.wav", {
+                    type: "audio/wav",
+                });
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                audioInput.files = transfer.files;
+                status.textContent = `Запись готова. Нажмите «${form.querySelector('[type="submit"]').textContent}».`;
+                samples = [];
+            }
+
+            startButton.addEventListener("click", async () => {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                if (!navigator.mediaDevices || !AudioContextClass) {
+                    status.textContent = "Запись недоступна в этом браузере.";
+                    return;
+                }
+                try {
+                    audioInput.value = "";
+                    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    audioContext = new AudioContextClass();
+                    await audioContext.resume();
+                    source = audioContext.createMediaStreamSource(stream);
+                    processor = audioContext.createScriptProcessor(4096, 1, 1);
+                    samples = [];
+                    processor.onaudioprocess = (event) => {
+                        samples.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+                        event.outputBuffer.getChannelData(0).fill(0);
+                    };
+                    source.connect(processor);
+                    processor.connect(audioContext.destination);
+                    startButton.disabled = true;
+                    stopButton.disabled = false;
+                    status.textContent = "Идет запись...";
+                    stopTimer = setTimeout(stopRecording, 5000);
+                } catch (error) {
+                    if (stream) {
+                        stream.getTracks().forEach((track) => track.stop());
+                        stream = null;
+                    }
+                    if (audioContext && audioContext.state !== "closed") {
+                        await audioContext.close();
+                        audioContext = null;
+                    }
+                    status.textContent = `Не удалось получить доступ к микрофону: ${error.message}`;
+                }
+            });
+
+            stopButton.addEventListener("click", stopRecording);
+        });
+    </script>
+</body>
+</html>
